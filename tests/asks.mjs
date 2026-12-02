@@ -46,6 +46,13 @@ tab.send(JSON.stringify({ type: "pair", code: CODE, project: "p1" }));
 await wait(600);
 
 check("the bridge says it takes requests", paired?.asks === true);
+check("the bridge says it keeps itself current (level 3)", paired?.level === 3);
+// Codex runs a tool without asking the author when the tool says it is not
+// destructive and stays on this machine: reading, opening, proposing and
+// answering requests must say so, or a request stops at a prompt.
+const listed0 = (await hub.client.listTools()).tools;
+const safe = (n) => { const a = listed0.find((t) => t.name === n)?.annotations; return a?.destructiveHint === false && a?.openWorldHint === false; };
+check("the tools an answer uses are marked safe", ["bridge_status", "project_open", "file_read", "requests_list", "requests_wait", "revision_propose", "revision_propose_set", "revisions_list"].every(safe) && !safe("file_delete"));
 
 // With two sessions and no choice, the tab is told to choose.
 tab.send(JSON.stringify({ type: "ask", id: "q1", file: "main.xtex", text: "a long sentence", request: "shorten it" }));
