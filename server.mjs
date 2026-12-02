@@ -74,7 +74,7 @@ const PUBLIC_APP = "https://vitela.artificialfallibility.com/app";
 // client, its tabs reconnecting on their own; one that does not is a
 // vitela-bridge of an earlier version, and only such a process is ended.
 import { WebSocket } from "ws";
-import { execSync, spawn } from "node:child_process";
+import { execFile, execSync, spawn } from "node:child_process";
 
 // ── The bridge renews itself ─────────────────────────────────────────────
 // An agent session lives for weeks and keeps the bridge it started with,
@@ -143,6 +143,30 @@ const LISTENS = process.env.VITELA_BRIDGE_LISTENS === "1" || (() => {
   } catch { return false; }
 })();
 const selfSession = { tabSock: null, info: selfInfo, asks: true, listens: LISTENS }; // this process's own MCP session
+// Codex has no channel, but it names its thread on every tool call
+// (`_meta.threadId`, read off the wire with Codex 0.173 on 2026-12-02), and
+// `codex queue --thread <id> --message <text>` starts a turn in that open
+// session. With both, a request from the tab sets Codex working by itself,
+// as the channel does for Claude Code: a co-author on Codex had asked from
+// the tab and nothing happened (2026-12-02). The session listens from its
+// first tool call, which pairing already makes.
+let codexThread = carried?.codexThread ?? null;
+const CODEX = process.env.VITELA_BRIDGE_CODEX ?? "codex";
+if (codexThread) selfSession.listens = true;
+function noteThread(meta) {
+  const id = meta?.threadId;
+  if (typeof id !== "string" || !/^[0-9A-Za-z-]{8,64}$/.test(id) || id === codexThread) return;
+  codexThread = id;
+  if (selfSession.listens) return;
+  selfSession.listens = true;
+  if (mode === "hub") tellTabs();
+  else if (hubServer?.readyState === 1) hubServer.send(JSON.stringify({ type: "listens" }));
+}
+function queueInCodex(content) {
+  execFile(CODEX, ["queue", "--thread", codexThread, "--message", content], { timeout: 30_000 }, (error) => {
+    if (error) process.stderr.write(`vitela-bridge: codex queue failed: ${error.message}\n`);
+  });
+}
 sessions.add(selfSession);
 
 function tabList() { return [...tabs].filter((t) => t.readyState === 1); }
@@ -324,6 +348,7 @@ function startHub(wss) {
         return;
       }
       // role === "session": relay a call to the right tab and answer back
+      if (msg.type === "listens") { session.listens = session.asks; tellTabs(); return; }
       if (msg.type === "call") {
         routeForSession(session, msg.tool, msg.args, msg.timeout ?? 120_000)
           .then((value) => session.deliver({ type: "call-result", cid: msg.cid, ok: true, value }))
@@ -378,7 +403,7 @@ function startClient() {
     const ws = new WebSocket(url, { rejectUnauthorized: false });
     hubServer = ws;
     const silence = setTimeout(() => { if (!answered && mode === "client") { try { ws.close(); } catch { /* down */ } takeOver(); } }, 2500);
-    ws.on("open", () => { ws.send(JSON.stringify({ type: "attach", code: CODE, id: selfInfo.id, name: selfName(), since: STARTED, paper: selfInfo.paper, asks: true, listens: LISTENS })); });
+    ws.on("open", () => { ws.send(JSON.stringify({ type: "attach", code: CODE, id: selfInfo.id, name: selfName(), since: STARTED, paper: selfInfo.paper, asks: true, listens: selfSession.listens })); });
     ws.on("message", (raw) => {
       let msg; try { msg = JSON.parse(String(raw)); } catch { return; }
       if (msg.type === "attached") { answered = true; attached = true; refusals = 0; clearTimeout(silence); socketError = null; readyResolve(); return; }
@@ -569,6 +594,7 @@ function receive(event) {
   const meta = { kind: event.kind, request_id: event.id, file: event.file };
   if (event.revision) meta.revision = event.revision;
   server.server.notification({ method: "notifications/claude/channel", params: { content, meta } }).catch(() => { /* no client listening */ });
+  if (codexThread) queueInCodex(content);
 }
 /** A proposal that names a request answers it: it leaves the inbox. */
 function answered(args) {
@@ -618,7 +644,7 @@ The author works in the review margin: every proposal is a CARD they accept, rej
 5. Pages, length and errors are measured in Vitela: call compile after the author accepts, read pages and errors. Do not compile elsewhere before proposing.
 6. The author's reply on a card is feedback: revisions_list carries it as notes. Withdraw the card and propose again, improved. Never repeat a refused proposal unchanged.
 7. Never write text: read, check, compile, propose. The document changes only when the author accepts.
-8. The author can write to you from the tab: a request about text they selected, or the comment they left when rejecting your card. Each arrives as a <channel source="vitela-bridge" kind="ask|rejected" request_id="..."> message when this session was started with the channel, and always waits in requests_list; when the author asks you to stay listening, requests_wait holds a call open until one arrives. Answer each with a card and pass its request_id as \`request\` in revision_propose or revision_propose_set: the tab shows the card as the answer, and the request leaves the list. A rejection's comment is feedback on that card: propose again, improved.`;
+8. The author can write to you from the tab: a request about text they selected, or the comment they left when rejecting your card. Each arrives as a <channel source="vitela-bridge" kind="ask|rejected" request_id="..."> message when this session was started with the channel, in Codex as a new message in this session, and always waits in requests_list; when the author asks you to stay listening, requests_wait holds a call open until one arrives. Answer each with a card and pass its request_id as \`request\` in revision_propose or revision_propose_set: the tab shows the card as the answer, and the request leaves the list. A rejection's comment is feedback on that card: propose again, improved.`;
 
 // experimental["claude/channel"]: the bridge may push the author's requests
 // into the session (see receive). A client that does not know it ignores it.
@@ -812,6 +838,7 @@ const transport = new StdioServerTransport();
 transport.onmessage = (msg) => {
   lastTraffic = Date.now();
   if (msg?.method === "initialize" && msg.id !== REPLAY) hello = msg.params;
+  if (msg?.method === "tools/call") noteThread(msg.params?._meta);
   if (msg?.method === "notifications/cancelled") inflight.delete(msg.params?.requestId);
   else if (msg?.method && msg.id !== undefined) inflight.add(msg.id);
 };
@@ -882,6 +909,7 @@ function renewWhenIdle() {
       since: STARTED,
       paper: selfSession.tabSock?._project ?? selfInfo.paper,
       inbox: inbox.map((event) => ({ event, handed: handed.has(event) })),
+      codexThread,
     }), { mode: 0o600 });
     process.stderr.write(`vitela-bridge: build ${newer.build} is on disk (this is ${BUILD}); loading it in place\n`);
     process.execve(process.execPath, [process.execPath, ...process.execArgv, SELF, ...process.argv.slice(2)], { ...process.env, VITELA_BRIDGE_CARRY: file });

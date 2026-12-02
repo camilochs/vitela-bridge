@@ -130,6 +130,31 @@ check("the author's choice wins over the listening session", other.heard.some((p
 tab2.close();
 await listener.client.close();
 
+// A Codex session: no channel, but its tool calls name its thread, and the
+// bridge queues each request into that thread with `codex queue`. A stand-in
+// for the codex binary records what it was asked to run.
+const { mkdtempSync, writeFileSync, readFileSync, existsSync, chmodSync } = await import("node:fs");
+const { join } = await import("node:path");
+const { tmpdir } = await import("node:os");
+const dir = mkdtempSync(join(tmpdir(), "asks-codex-"));
+const fakeCodex = join(dir, "codex"), record = join(dir, "argv.json");
+writeFileSync(fakeCodex, `#!${process.execPath}\nrequire("fs").writeFileSync(${JSON.stringify(record)}, JSON.stringify(process.argv.slice(2)));\n`);
+chmodSync(fakeCodex, 0o755);
+const codex = await session("codex-session", { VITELA_BRIDGE_CODEX: fakeCodex });
+await wait(1500);
+const THREAD = "01a2376b-4a55-7311-8910-bad57af146d1";
+await codex.client.callTool({ name: "requests_list", arguments: {}, _meta: { threadId: THREAD } });
+await wait(400);
+const codexRow = rows.find((r) => r.name.startsWith("codex-session"));
+check("a Codex session listens once a tool call names its thread", codexRow?.listens === true);
+tab.send(JSON.stringify({ type: "choose", session: codexRow?.id }));
+await wait(300);
+tab.send(JSON.stringify({ type: "ask", id: "q7", file: "main.xtex", text: "a seventh sentence", request: "wake codex" }));
+for (let i = 0; i < 30 && !existsSync(record); i++) await wait(100);
+const argv = existsSync(record) ? JSON.parse(readFileSync(record, "utf8")) : [];
+check("the request is queued into that Codex thread", argv[0] === "queue" && argv[argv.indexOf("--thread") + 1] === THREAD && /wake codex/.test(argv[argv.indexOf("--message") + 1] ?? "") && /request: "q7"/.test(argv[argv.indexOf("--message") + 1] ?? ""));
+await codex.client.close();
+
 tab.close();
 await other.client.close();
 await hub.client.close();
