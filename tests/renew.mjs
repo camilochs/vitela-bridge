@@ -21,7 +21,7 @@ const SERVER = join(dir, "server.mjs");
 const original = readFileSync(`${here}server.mjs`, "utf8");
 writeFileSync(SERVER, original);
 symlinkSync(`${here}node_modules`, join(dir, "node_modules"));
-const env = { ...process.env, VITELA_BRIDGE_PORT: String(PORT), VITELA_BRIDGE_CODE: CODE, VITELA_BRIDGE_HOST: "127.0.0.1", VITELA_BRIDGE_CERT: "", VITELA_BRIDGE_KEY: "", VITELA_BRIDGE_WATCH_MS: "300" };
+const env = { ...process.env, VITELA_BRIDGE_PORT: String(PORT), VITELA_BRIDGE_CODE: CODE, VITELA_BRIDGE_HOST: "127.0.0.1", VITELA_BRIDGE_CERT: "", VITELA_BRIDGE_KEY: "", VITELA_BRIDGE_WATCH_MS: "300", VITELA_BRIDGE_UPDATE: "0" };
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 async function until(test, ms) { const end = Date.now() + ms; while (Date.now() < end) { if (await test()) return true; await wait(250); } return false; }
 

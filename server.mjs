@@ -11,7 +11,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { WebSocketServer } from "ws";
 import { createServer as createTlsServer } from "node:https";
 import { createHash, randomInt } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -96,6 +96,9 @@ function buildOnDisk() {
   try { return createHash("sha256").update(readFileSync(SELF)).digest("hex").slice(0, 12); } catch { return null; }
 }
 const BUILD = buildOnDisk();
+// What this bridge can do, for the tab: 3 = it keeps itself current. A tab
+// paired with a lower level (or none) tells the author how to update once.
+const LEVEL = 3;
 /** What the image before this one handed over, when this is a renewal. */
 const carried = (() => {
   const file = process.env.VITELA_BRIDGE_CARRY;
@@ -272,7 +275,7 @@ function startHub(wss) {
         if (refusals.length >= 5) { socket.close(); return; }
         if (msg.type === "pair" && String(msg.code) === CODE) {
           role = "tab"; socket._project = msg.project ?? null; socket._session = null; tabs.add(socket);
-          socket.send(JSON.stringify({ type: "paired", asks: true })); // this bridge takes the author's requests; an earlier one drops them
+          socket.send(JSON.stringify({ type: "paired", asks: true, level: LEVEL })); // this bridge takes the author's requests; an earlier one drops them
           // A session that had opened this paper takes the tab back: after a
           // handover the tabs reconnect on their own and find their session.
           const owner = [...sessions].find((s) => !s.tabSock && s.info?.paper && s.info.paper === socket._project);
@@ -653,7 +656,20 @@ const server = new McpServer(
   { instructions: EDITING_PROTOCOL, capabilities: { experimental: { "claude/channel": {} } } },
 );
 
+// What each tool does, said to the client. Codex asks the author to approve
+// every call of a tool that does not say it is safe, so a request from the
+// tab stopped at a prompt (measured with Codex 0.173, 2026-12-02: a tool
+// marked not destructive and closed-world runs without asking). The hints
+// are true: reading changes nothing; proposing writes a card the author
+// accepts or rejects, never the text; verify reaches registries outside
+// this machine; prune and delete remove things.
+const READS = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
+const PROPOSES = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+const REACHES_OUT = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
+const REMOVES = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
+
 server.registerTool("bridge_status", {
+  annotations: READS,
   description: "Whether a Vitela tab is paired, the pairing code to type in Vitela (Agent button), and a link that pairs the tab by itself when opened. The code is stable on this machine, so the author needs it once; Vitela remembers it afterwards.",
   inputSchema: {},
 }, async () => {
@@ -678,51 +694,61 @@ server.registerTool("bridge_status", {
 });
 
 server.registerTool("projects_list", {
+  annotations: READS,
   description: "The projects in the paired Vitela tab: id, name, root file, last update.",
   inputSchema: {},
 }, run("projects.list"));
 
 server.registerTool("project_open", {
+  annotations: PROPOSES,
   description: "Switch the tab to a project by id (from projects_list). With several sessions on one bridge, this binds the session to the tab showing that project.",
   inputSchema: { id: z.string() },
 }, run("project.open"));
 
 server.registerTool("files_list", {
+  annotations: READS,
   description: "Files and assets of the open project.",
   inputSchema: {},
 }, run("files.list"));
 
 server.registerTool("file_read", {
+  annotations: READS,
   description: "Read one text file of the open project.",
   inputSchema: { path: z.string() },
 }, run("file.read"));
 
 server.registerTool("check", {
+  annotations: READS,
   description: "Run the ExactTeX check on the open project (with its verification record if present): diagnostics, coverage, bibliography state.",
   inputSchema: {},
 }, run("check"));
 
 server.registerTool("compile", {
+  annotations: PROPOSES,
   description: "Compile the open project to PDF in the tab; returns page count and diagnostics. The first compile of a session can take a minute.",
   inputSchema: {},
 }, run("compile", 400_000));
 
 server.registerTool("claims", {
+  annotations: READS,
   description: "Inventory of the document's external claims: bibliography entries, urls, dois, repositories, with spans.",
   inputSchema: {},
 }, run("claims"));
 
 server.registerTool("verify", {
+  annotations: REACHES_OUT,
   description: "Verify the open project's external claims against the public registries (network), writing the dated record; returns the run's metrics and the record summary.",
   inputSchema: {},
 }, run("verify", 300_000));
 
 server.registerTool("report", {
+  annotations: READS,
   description: "The submission report data: diagnostics, dead floats, bibliography state, external claims with verdicts, coverage.",
   inputSchema: {},
 }, run("report"));
 
 server.registerTool("revision_propose", {
+  annotations: PROPOSES,
   description: "Propose a change as an ExactTeX revision (@add/@del/@sub) the author accepts or rejects in Vitela as ONE card. Never edits text directly. Granularity is the rule the author feels most: one card per block they read as a unit (a paragraph, a section, the front matter, everything before or after a figure) — never a burst of small cards, never one per sentence; a cut or rewrite of a paper is two substitutions, one before the figure and one after it. The tab rehearses the accept and the reject of every proposal before writing it and refuses what the compiler cannot resolve, with nothing written and a message that says what to do instead: a bare `%` on the LAST line of a piece (end the piece a line earlier, or escape it as `\\%` — a comment line inside a long piece is fine), a `->` in either half of a substitution (cut the piece around the figure, or send a deletion and an addition as one set), braces that do not balance (cut where they close). `file` must be an .xtex, .tex or .bib source: a .cls, a .sty or a verification record cannot carry a revision and the tab refuses it. Also refused at the door, nothing written: an anchor inside a command's argument or a braced group (propose the enclosing block whole — a caption, a figure — or pass `force: true` when the cut must start there), and a space right after a macro's opening brace (`\\rfive{ and}`: TeX drops that space and the words glue; put the space before the macro). `anchor` is exact prose to find in the file (first occurrence in live text); for add, the new text is inserted right after the anchor (placement `inline`, default), as a paragraph of its own after the anchor's line (placement `paragraph`), or as a block on its own lines (placement `block`) — which is how a structure travels: a typed table `\\table(tab:x) {...}`, a `figure` environment, a `tikzpicture`. Braces are welcome as long as they balance; for del, the anchor itself is proposed for removal; for sub, the anchor is proposed to become `text`. Always pass `model` (the model you run on, e.g. claude-fable-5-1) and `provider` (e.g. Anthropic): the revision is signed with your client, version and model so the author can trace who proposed what. The proposal is checked before it is written: an error the document does not already have refuses it, with the diagnostic — nothing is written, so fix the proposal and send it again. An advisory comes back beside the answer. `force: true` writes it anyway, for a change that only becomes valid with another one.",
   inputSchema: {
     file: z.string(),
@@ -747,6 +773,7 @@ server.registerTool("revision_propose", {
 });
 
 server.registerTool("revision_propose_set", {
+  annotations: PROPOSES,
   description: "Propose a change that needs several edits as ONE revision the author accepts or rejects whole: the preamble line a figure needs and the figure itself, the removal of an old table and the arrival of its replacement, a table and the sentence that introduces it. `message` is what the author reads on the card; `edits` are the same fields `revision_propose` takes (file, kind, anchor, text, placement), applied in order, each against the text the ones before it leave. They arrive as one card in the margin, one group in the sidecar, and one row in revisions_list; Accept resolves them all in one pass, Reject removes them all. The check runs over the result of the whole set, so an edit that cannot be placed, or a set that would break the document, fails before anything is written — nothing half-applied, ever. Keep the pieces few and large (see revision_propose): a set is one change in several places, not a burst of small edits. Pass `model` and `provider` as for revision_propose; `force: true` reaches every piece — it writes past an error the set would introduce, and lets a piece start inside a braced group when the cut must fall there.",
   inputSchema: {
     message: z.string(),
@@ -773,11 +800,13 @@ server.registerTool("revision_propose_set", {
 });
 
 server.registerTool("asset_put", {
+  annotations: PROPOSES,
   description: "Write an image or PDF into the open project so a figure can point at it, or a class or style file (.cls, .bst, .sty) that a journal template needs: `path` is the file name inside the project (subfolders allowed, no ..), `base64` its bytes. Only pdf, png, jpg, svg, cls, bst and sty, up to 8 MB; a class or style lands as a project file. The file appears in the author's tree at once; the text that uses it still travels as a revision the author accepts. Sources the author reviews (.tex, .xtex, .bib) never travel this way.",
   inputSchema: { path: z.string(), base64: z.string() },
 }, run("asset.put"));
 
 server.registerTool("page_image", {
+  annotations: READS,
   description: "Look at the compiled PDF: one page as an image, rendered in the tab from the document the reader sees. Use it to judge what only the eye can judge — a table wider than its column, a figure that broke across pages, a float that landed far from its text, a caption that overflows. `page` is 1-based; `scale` 0.5 to 3 (1.5 reads well). Compile first.",
   inputSchema: { page: z.number().optional(), scale: z.number().optional() },
 }, async (args) => {
@@ -795,26 +824,31 @@ server.registerTool("page_image", {
 });
 
 server.registerTool("file_delete", {
+  annotations: REMOVES,
   description: "Remove a file the AGENT wrote by mistake — today only a `.xtexrev.broken` left behind by an earlier version of this bridge. It refuses every other path: the author's documents, bibliographies, class files and sidecars are the author's, deleted from the file tree and never by an agent.",
   inputSchema: { path: z.string() },
 }, run("file.delete"));
 
 server.registerTool("revision_withdraw", {
+  annotations: PROPOSES,
   description: "Take back a proposal the agent itself made: the construct leaves the text and the document returns to what it said before — an addition's text goes, a deletion's and a substitution's original text stays — and the sidecar record goes with it. Only a revision whose author is an agent can be withdrawn; the author's own changes are the author's. Use it when a proposal was wrong, or when the compiler can no longer resolve it, instead of asking the author to repair it by hand.",
   inputSchema: { id: z.string() },
 }, run("revision.withdraw"));
 
 server.registerTool("revisions_prune", {
+  annotations: REMOVES,
   description: "Drop sidecar records whose construct is no longer in the text — the repair for a record left behind when a change removed prose that held another pending one. Returns the ids dropped. It never touches a record whose construct is still there.",
   inputSchema: {},
 }, run("revisions.prune"));
 
 server.registerTool("requests_list", {
+  annotations: READS,
   description: "What the author has asked of this session from the Vitela tab and no card has answered yet: requests about a selected stretch of text (kind ask: the exact text, the file, what to change) and rejections of your cards with the author's comment (kind rejected). Answer each with a card and pass its id as `request` in revision_propose or revision_propose_set; that removes it from this list. When the session runs with the channel these also arrive on their own as channel messages.",
   inputSchema: {},
 }, async () => text(inbox.length ? inbox : "no request is waiting"));
 
 server.registerTool("requests_wait", {
+  annotations: READS,
   description: "Wait for the author to ask something from the Vitela tab: the call stays open until a request or a rejection arrives, and returns it (same fields as requests_list), or returns empty-handed after `seconds` (default 50, at most 300; stay under your client's tool-call limit). Works in any MCP client. Use it only when the author asks you to stay listening: answer what arrives with a card that names its id as `request`, then call it again. Each request is returned once; what is still unanswered stays in requests_list.",
   inputSchema: { seconds: z.number().min(1).max(300).optional() },
 }, async (args, extra) => {
@@ -823,6 +857,7 @@ server.registerTool("requests_wait", {
 });
 
 server.registerTool("revisions_list", {
+  annotations: READS,
   description: "Pending revisions in the open project with their authors and status. Each row carries any `notes` the author left on that card (the Reply button writes them): read them as feedback and RE-PROPOSE the change improved — withdraw the old proposal (revision_withdraw) and propose a better one that answers the note.",
   inputSchema: {},
 }, run("revisions.list"));
@@ -919,6 +954,46 @@ function renewWhenIdle() {
   }
 }
 setInterval(lookForNewer, Number(process.env.VITELA_BRIDGE_WATCH_MS ?? 5000)).unref();
+
+// An installed copy keeps itself current. `npx github:camilochs/vitela-bridge`
+// installs once and runs that copy for good: npx never fetches it again, so
+// every fix waited for the author to clear a cache by hand (a co-author on
+// Codex, 2026-12-02). A copy that is not a git checkout fetches the published
+// server.mjs, makes sure it loads beside this one (same node_modules), and
+// only then puts it in place; lookForNewer renews the running session from
+// it. A download that does not load is thrown away and nothing changes.
+// VITELA_BRIDGE_UPDATE=0 turns it off.
+const UPDATE_URL = process.env.VITELA_BRIDGE_UPDATE_URL ?? "https://raw.githubusercontent.com/camilochs/vitela-bridge/main/server.mjs";
+let updating = false;
+async function fetchUpdate() {
+  if (updating || process.env.VITELA_BRIDGE_UPDATE === "0" || existsSync(join(dirname(SELF), ".git"))) return;
+  updating = true;
+  const temp = join(dirname(SELF), `.server-update-${process.pid}.mjs`);
+  try {
+    const response = await fetch(UPDATE_URL, { signal: AbortSignal.timeout(20_000) });
+    if (!response.ok) return;
+    const code = await response.text();
+    if (code.length > 2_000_000 || !code.includes("vitela-bridge")) return;
+    if (createHash("sha256").update(code).digest("hex").slice(0, 12) === buildOnDisk()) return;
+    writeFileSync(temp, code);
+    const loads = await new Promise((resolve) => {
+      const probe = spawn(process.execPath, [temp], { env: { ...process.env, VITELA_BRIDGE_PROBE: "1" }, stdio: "ignore" });
+      const stop = setTimeout(() => probe.kill(), 20_000);
+      probe.on("error", () => { clearTimeout(stop); resolve(false); });
+      probe.on("exit", (status) => { clearTimeout(stop); resolve(status === 0); });
+    });
+    if (!loads) { process.stderr.write("vitela-bridge: a newer bridge is published but does not load here; staying on this one\n"); return; }
+    renameSync(temp, SELF);
+    process.stderr.write("vitela-bridge: downloaded the published bridge; it loads at the next quiet moment\n");
+  } catch { /* offline or not writable: try again later */ } finally {
+    rmSync(temp, { force: true });
+    updating = false;
+  }
+}
+if (!PROBE) {
+  setTimeout(fetchUpdate, Number(process.env.VITELA_BRIDGE_UPDATE_FIRST_MS ?? 10_000)).unref();
+  setInterval(fetchUpdate, Number(process.env.VITELA_BRIDGE_UPDATE_MS ?? 30 * 60_000)).unref();
+}
 setInterval(renewWhenIdle, 500).unref();
 
 await Promise.race([ready, new Promise((r) => setTimeout(r, 3000))]);
