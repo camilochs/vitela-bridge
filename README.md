@@ -106,6 +106,7 @@ The bridge tells the agent how to edit when it connects (the MCP server's instru
 4. **What a card cannot carry**, and the way round: a bare `%` on the last line of a piece (end the piece a line earlier, or escape it as `\%` — a comment line inside a long piece is fine); a `->` inside a substitution (cut the piece around the figure, or send a deletion and an addition as one set); braces that do not balance (cut where they close); an anchor inside a command's argument or a braced group (propose the enclosing block whole, or `force: true` when the cut must start there — force reaches every piece of a set).
 5. **Pages and errors are measured in Vitela**: `compile` after the author accepts. Nothing is compiled elsewhere first.
 6. **A reply on a card is feedback**: `revisions_list` carries it as `notes`; withdraw and propose again, improved.
+7. **One paragraph, one line.** The agent writes each paragraph on a single line, with no breaks inside it. The editor wraps it, and I can edit it afterwards without repairing ragged lines. A line break stays only where TeX reads one: table rows, aligned math, verbatim, a line that ends in `%` or `\\`.
 
 ## Asking from the tab
 
