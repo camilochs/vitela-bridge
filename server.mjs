@@ -108,6 +108,43 @@ function inside(dir, name) {
 }
 
 /** The Live session of one tab socket; created on its first live message. */
+// XeLaTeX reads the source as Unicode; a paper written for pdfLaTeX often
+// loads T1 fonts, where a dash, a quote or an accent typed as itself prints
+// nothing. This file maps them to the commands pdfLaTeX uses, and the root
+// reads it under XeTeX only, on the line of \documentclass so that no line
+// moves (the director saw the dash vanish, 2026-12-09).
+const LIVE_UNICODE = [
+  "% Written by the Vitela bridge for Live: read by XeLaTeX only.",
+  "\\RequirePackage{newunicodechar}",
+  ...[["\u2014", "\\textemdash{}"], ["\u2013", "\\textendash{}"], ["\u2018", "`"], ["\u2019", "'"], ["\u201C", "``"], ["\u201D", "''"],
+      ["\u2026", "\\ldots{}"], ["\u00A0", "~"], ["\u00AB", "\\guillemotleft{}"], ["\u00BB", "\\guillemotright{}"], ["\u00B0", "\\textdegree{}"],
+      ["\u00A7", "\\S{}"], ["\u00D7", "\\texttimes{}"], ["\u2212", "\\textminus{}"],
+      ["\u00E1", "\\'a"], ["\u00E9", "\\'e"], ["\u00ED", "\\'\\i{}"], ["\u00F3", "\\'o"], ["\u00FA", "\\'u"], ["\u00C1", "\\'A"], ["\u00C9", "\\'E"], ["\u00CD", "\\'I"], ["\u00D3", "\\'O"], ["\u00DA", "\\'U"],
+      ["\u00E0", "\\`a"], ["\u00E8", "\\`e"], ["\u00F2", "\\`o"], ["\u00E2", "\\^a"], ["\u00EA", "\\^e"], ["\u00F4", "\\^o"],
+      ["\u00E4", "\\\"a"], ["\u00EB", "\\\"e"], ["\u00EF", "\\\"\\i{}"], ["\u00F6", "\\\"o"], ["\u00FC", "\\\"u"], ["\u00D6", "\\\"O"], ["\u00DC", "\\\"U"],
+      ["\u00F1", "\\~n"], ["\u00D1", "\\~N"], ["\u00E7", "\\c{c}"], ["\u00C7", "\\c{C}"], ["\u00DF", "\\ss{}"], ["\u00F8", "\\o{}"], ["\u00E5", "\\aa{}"]]
+    .map(([u, cmd]) => `\\newunicodechar{${u}}{${cmd}}`),
+  "",
+].join("\n");
+function liveRoot(text) {
+  const m = /\\documentclass\s*(\[[^\]]*\])?\s*\{[^}]*\}/.exec(text);
+  return m ? text.slice(0, m.index + m[0].length) + "\\ifdefined\\XeTeXrevision\\input{vitela-live-unicode}\\fi" + text.slice(m.index + m[0].length) : text;
+}
+// One XeLaTeX pass and the bibliography tool, so TeXpresso starts with the
+// .aux and .bbl a printed paper has: citations and references resolved.
+function liveBibliography(dir, root, done) {
+  const stem = livePath.basename(root).replace(/\.tex$/, "");
+  const text = (() => { try { return liveFs.readFileSync(root, "utf8"); } catch { return ""; } })();
+  const tool = /\\addbibresource\b/.test(text) ? "biber" : /\\bibliography\s*\{/.test(text) ? "bibtex" : null;
+  const pass = (then) => execFile("xelatex", ["-interaction=nonstopmode", "-no-pdf", livePath.basename(root)], { cwd: dir, timeout: 120_000 }, () => then());
+  // A pass writes the citations, the tool writes the .bbl, and a second
+  // pass writes the numbers the citations print into the .aux.
+  pass(() => {
+    if (!tool) { done(); return; }
+    execFile(tool, [stem], { cwd: dir, timeout: 60_000 }, () => pass(done));
+  });
+}
+
 function liveFor(socket) {
   if (socket._live) return socket._live;
   let child = null, dir = null, pages = null, root = null;
@@ -138,6 +175,14 @@ function liveFor(socket) {
     }
     root = inside(dir, msg.root ?? "main.tex");
     if (!root || !liveFs.existsSync(root)) { tell({ type: "live-error", reason: "the root file is missing" }); return; }
+    liveFs.writeFileSync(livePath.join(dir, "vitela-live-unicode.tex"), LIVE_UNICODE);
+    liveFs.writeFileSync(root, liveRoot(liveFs.readFileSync(root, "utf8")));
+    tell({ type: "live-preparing" });
+    const mine = dir;
+    liveBibliography(dir, root, () => { if (dir === mine) launch(); });
+  }
+
+  function launch() {
     child = spawn(TEXPRESSO, ["-json", "-lines", "-texlive", root], {
       cwd: dir,
       env: { ...process.env, SDL_VIDEODRIVER: "dummy", TEXPRESSO_EXPORT_DIR: pages, TEXPRESSO_EXPORT_SCALE: process.env.VITELA_LIVE_SCALE ?? "2" },
@@ -161,6 +206,7 @@ function liveFor(socket) {
       }
     });
     child.on("exit", () => { if (child) { child = null; tell({ type: "live-stopped" }); } });
+    send(["rerun", "t"]); // references and the table of contents settle by themselves
     tell({ type: "live-started" });
   }
 
@@ -170,9 +216,34 @@ function liveFor(socket) {
       const target = inside(dir, f.name);
       if (!target || typeof f.text !== "string" || texts.get(f.name) === f.text) continue;
       texts.set(f.name, f.text);
-      liveFs.writeFileSync(target, f.text);
-      send(["open", target, f.text]);
+      const written = target === root ? liveRoot(f.text) : f.text;
+      liveFs.writeFileSync(target, written);
+      send(["open", target, written]);
     }
+    const keys = citations();
+    if (keys !== citedKeys) { citedKeys = keys; refreshBibliography(); }
+  }
+
+  // A new citation needs the bibliography tool: run it in the background,
+  // and hand TeXpresso the new .bbl when it differs.
+  let citedKeys = "";
+  let bibTimer = null;
+  function citations() {
+    const keys = new Set();
+    for (const [name, text] of texts) if (name.endsWith(".tex")) for (const m of text.matchAll(/\\\w*cite\w*\*?(?:\[[^\]]*\])*\{([^}]*)\}/g)) for (const k of m[1].split(",")) keys.add(k.trim());
+    return [...keys].sort().join(",");
+  }
+  function refreshBibliography() {
+    clearTimeout(bibTimer);
+    bibTimer = setTimeout(() => {
+      if (!dir || !root) return;
+      const bbl = root.replace(/\.tex$/, ".bbl");
+      const before = (() => { try { return liveFs.readFileSync(bbl, "utf8"); } catch { return ""; } })();
+      liveBibliography(dir, root, () => {
+        let after = ""; try { after = liveFs.readFileSync(bbl, "utf8"); } catch { return; }
+        if (after && after !== before) { send(["open", bbl, after]); send(["rerun-once"]); }
+      });
+    }, 1200);
   }
 
   function view(msg) {
