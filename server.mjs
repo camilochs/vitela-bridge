@@ -314,6 +314,17 @@ function startHub(wss) {
           const chosen = [...sessions].find((s) => s.info?.id === msg.session);
           socket._chose = chosen ?? null; // the author's own choice outranks where a request would go by itself
           if (chosen) bind(chosen, socket); else if (socket._session) unbind(socket._session);
+        } else if (msg.type === "accepted" || (msg.type === "rejected" && !String(msg.comment ?? "").trim())) {
+          // The author decided on one of the agent's cards. That is news, not
+          // a request: it goes to the session that works on this tab, or to
+          // the one session on the machine, and the tab is not answered.
+          const event = authorEvent(msg);
+          if (!event) return;
+          event.project = clip(socket._project, 100);
+          const able = [...sessions].filter((s) => s.asks);
+          const target = socket._session?.asks ? socket._session : able.length === 1 ? able[0] : null;
+          if (!target) return;
+          if (target === selfSession) receive(event); else target.deliver({ type: "event", event });
         } else if (msg.type === "ask" || msg.type === "rejected") {
           // The author asks for a change, or rejects a card with a comment:
           // it goes to the session that works on this tab. A tab no session
@@ -570,7 +581,7 @@ function nextRequests(ms, signal) {
 const clip = (value, max) => String(value ?? "").slice(0, max);
 /** A tab's message, reduced to the fields the agent reads, with sizes bounded. */
 function authorEvent(msg) {
-  const kind = msg.type === "rejected" ? "rejected" : "ask";
+  const kind = msg.type === "rejected" ? "rejected" : msg.type === "accepted" ? "accepted" : "ask";
   const event = {
     kind,
     id: /^[A-Za-z0-9_-]{1,40}$/.test(String(msg.id ?? "")) ? String(msg.id) : `q${Date.now().toString(36)}${nextEvent++}`,
@@ -582,10 +593,27 @@ function authorEvent(msg) {
     excerpt: clip(msg.excerpt, 4000),
   };
   if (kind === "ask" && !(event.request.trim() && event.text)) return null;
-  if (kind === "rejected" && !event.revision) return null;
+  if ((kind === "rejected" || kind === "accepted") && !event.revision) return null;
   return event;
 }
+// What the author decided on this session's cards, newest last: an
+// acceptance, or a rejection without a comment. Nothing to answer, so it
+// never enters the inbox; decisions_list hands each over once, and a
+// session with the channel is told at once (the director, 2026-12-09:
+// "siempre la acepto y no te enteras").
+const decisions = []; // { kind, revision, file, excerpt, project, at, read }
+function decided(event) {
+  decisions.push({ kind: event.kind, revision: event.revision, file: event.file, excerpt: event.excerpt, project: event.project ?? "", at: new Date().toISOString(), read: false });
+  while (decisions.length > 100) decisions.shift();
+  const paper = event.project ? ` (project ${event.project})` : "";
+  const content = event.kind === "accepted"
+    ? `The author accepted your card ${event.revision} in ${event.file}${paper}. It is now part of the document; nothing to answer.`
+    : `The author rejected your card ${event.revision} in ${event.file}${paper}, without a comment. The original text stands; nothing to answer unless the author asks.`;
+  server.server.notification({ method: "notifications/claude/channel", params: { content, meta: { kind: event.kind, revision: event.revision, file: event.file } } }).catch(() => { /* no client listening */ });
+  if (codexThread) queueInCodex(content);
+}
 function receive(event) {
+  if (event.kind === "accepted" || (event.kind === "rejected" && !event.comment?.trim())) { decided(event); return; }
   inbox.push({ ...event, at: new Date().toISOString() });
   for (const wake of [...waiters]) wake();
   // The bridge has already put this session on the tab the request came
@@ -647,7 +675,7 @@ The author works in the review margin: every proposal is a CARD they accept, rej
 5. Pages, length and errors are measured in Vitela: call compile after the author accepts, read pages and errors. Do not compile elsewhere before proposing.
 6. The author's reply on a card is feedback: revisions_list carries it as notes. Withdraw the card and propose again, improved. Never repeat a refused proposal unchanged.
 7. Never write text: read, check, compile, propose. The document changes only when the author accepts.
-8. The author can write to you from the tab: a request about text they selected, or the comment they left when rejecting your card. Each arrives as a <channel source="vitela-bridge" kind="ask|rejected" request_id="..."> message when this session was started with the channel, in Codex as a new message in this session, and always waits in requests_list; when the author asks you to stay listening, requests_wait holds a call open until one arrives. Answer each with a card and pass its request_id as \`request\` in revision_propose or revision_propose_set: the tab shows the card as the answer, and the request leaves the list. A rejection's comment is feedback on that card: propose again, improved.
+8. The author can write to you from the tab: a request about text they selected, or the comment they left when rejecting your card. Each arrives as a <channel source="vitela-bridge" kind="ask|rejected" request_id="..."> message when this session was started with the channel, in Codex as a new message in this session, and always waits in requests_list; when the author asks you to stay listening, requests_wait holds a call open until one arrives. Answer each with a card and pass its request_id as \`request\` in revision_propose or revision_propose_set: the tab shows the card as the answer, and the request leaves the list. A rejection's comment is feedback on that card: propose again, improved. When the author accepts one of your cards, or rejects it without a comment, you are told the same way and it waits once in decisions_list: nothing to answer.
 9. One paragraph, one line. Write every paragraph you send on a single line: no line breaks inside a paragraph, no wrapping at 80 columns. The editor wraps long lines by itself, and the author edits this text by hand afterwards; hard breaks leave ragged lines to repair. Keep a line break only where TeX reads one: table rows, aligned math, verbatim, a line that ends in % or \\\\.`;
 
 // experimental["claude/channel"]: the bridge may push the author's requests
@@ -847,6 +875,16 @@ server.registerTool("requests_list", {
   description: "What the author has asked of this session from the Vitela tab and no card has answered yet: requests about a selected stretch of text (kind ask: the exact text, the file, what to change) and rejections of your cards with the author's comment (kind rejected). Answer each with a card and pass its id as `request` in revision_propose or revision_propose_set; that removes it from this list. When the session runs with the channel these also arrive on their own as channel messages.",
   inputSchema: {},
 }, async () => text(inbox.length ? inbox : "no request is waiting"));
+
+server.registerTool("decisions_list", {
+  annotations: READS,
+  description: "What the author decided on your cards in the Vitela tab since you last asked: each acceptance, and each rejection made without a comment (a rejection with a comment is a request: requests_list). Each decision is returned once, newest last, with the card's id, its file and an excerpt. Nothing here needs an answer: read it to know which of your changes are now in the document.",
+  inputSchema: {},
+}, async () => {
+  const fresh = decisions.filter((d) => !d.read);
+  for (const d of fresh) d.read = true;
+  return text(fresh.length ? fresh.map(({ read, ...d }) => d) : "no decision since you last asked");
+});
 
 server.registerTool("requests_wait", {
   annotations: READS,
