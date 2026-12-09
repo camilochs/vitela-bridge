@@ -74,7 +74,124 @@ const PUBLIC_APP = "https://vitela.artificialfallibility.com/app";
 // client, its tabs reconnecting on their own; one that does not is a
 // vitela-bridge of an earlier version, and only such a process is ended.
 import { WebSocket } from "ws";
-import { execFile, execSync, spawn } from "node:child_process";
+import { execFile, execFileSync, execSync, spawn } from "node:child_process";
+import liveFs from "node:fs";
+import livePath from "node:path";
+
+// Live, through TeXpresso: one TeXpresso per tab, fed the LaTeX the tab emits.
+//
+// The tab sends the project as TeX reads it ("live-start"), then every file
+// that changed ("live-update") and the line the author is on ("live-view").
+// TeXpresso keeps the document typeset up to the page in view and, after an
+// edit, sets that page again from the last point before the change: tens of
+// milliseconds on a 55-page paper, where a full run takes a second (measured
+// 2026-12-09). Each page it draws is written as a PNG (a TeXpresso built
+// with TEXPRESSO_EXPORT_DIR) and goes back to the tab as "live-page".
+//
+// TeXpresso runs only XeLaTeX, and only on macOS and Linux. Without it, the
+// bridge says so when the tab pairs (live: false) and the tab keeps its own
+// compile.
+
+
+function findTexpresso() {
+  const given = process.env.VITELA_TEXPRESSO;
+  if (given) return liveFs.existsSync(given) ? given : null;
+  try { return execFileSync("which", ["texpresso"], { encoding: "utf8" }).trim() || null; } catch { return null; }
+}
+const TEXPRESSO = findTexpresso();
+const liveAvailable = () => TEXPRESSO !== null;
+
+// A file the tab names stays inside the project folder.
+function inside(dir, name) {
+  const target = livePath.resolve(dir, String(name));
+  return target.startsWith(dir + livePath.sep) ? target : null;
+}
+
+/** The Live session of one tab socket; created on its first live message. */
+function liveFor(socket) {
+  if (socket._live) return socket._live;
+  let child = null, dir = null, pages = null, root = null;
+  const texts = new Map(); // name -> the text TeXpresso has
+  const tell = (m) => { try { socket.send(JSON.stringify(m)); } catch { /* the tab is gone */ } };
+  const send = (cmd) => { if (child?.stdin.writable) child.stdin.write(JSON.stringify(cmd) + "\n"); };
+
+  function stop() {
+    if (child) { try { child.kill(); } catch { /* already gone */ } child = null; }
+    if (dir) { liveFs.rm(dir, { recursive: true, force: true }, () => {}); dir = null; }
+    texts.clear();
+  }
+
+  function start(msg) {
+    stop();
+    if (!TEXPRESSO) { tell({ type: "live-error", reason: "TeXpresso is not installed on this computer" }); return; }
+    // The real path: on macOS the temporary folder sits behind a link (/var ->
+    // /private/var), and TeXpresso matches an edited file by the path it opened.
+    dir = liveFs.realpathSync(liveFs.mkdtempSync(livePath.join(tmpdir(), "vitela-live-")));
+    pages = livePath.join(dir, ".pages");
+    liveFs.mkdirSync(pages);
+    for (const f of msg.files ?? []) {
+      const target = inside(dir, f.name);
+      if (!target) continue;
+      liveFs.mkdirSync(livePath.dirname(target), { recursive: true });
+      if (typeof f.text === "string") { liveFs.writeFileSync(target, f.text); texts.set(f.name, f.text); }
+      else if (typeof f.b64 === "string") liveFs.writeFileSync(target, Buffer.from(f.b64, "base64"));
+    }
+    root = inside(dir, msg.root ?? "main.tex");
+    if (!root || !liveFs.existsSync(root)) { tell({ type: "live-error", reason: "the root file is missing" }); return; }
+    child = spawn(TEXPRESSO, ["-json", "-lines", "-texlive", root], {
+      cwd: dir,
+      env: { ...process.env, SDL_VIDEODRIVER: "dummy", TEXPRESSO_EXPORT_DIR: pages, TEXPRESSO_EXPORT_SCALE: process.env.VITELA_LIVE_SCALE ?? "2" },
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    let buffered = "";
+    child.stdout.on("data", (chunk) => {
+      buffered += chunk;
+      let nl;
+      while ((nl = buffered.indexOf("\n")) >= 0) {
+        const line = buffered.slice(0, nl); buffered = buffered.slice(nl + 1);
+        let m; try { m = JSON.parse(line); } catch { continue; }
+        if (m[0] === "page") {
+          const [, page, count, file, width, height] = m;
+          liveFs.readFile(file, (error, png) => {
+            if (error) return;
+            tell({ type: "live-page", page, count, width, height, png: png.toString("base64") });
+            liveFs.unlink(file, () => {});
+          });
+        }
+      }
+    });
+    child.on("exit", () => { if (child) { child = null; tell({ type: "live-stopped" }); } });
+    tell({ type: "live-started" });
+  }
+
+  function update(msg) {
+    if (!child) return;
+    for (const f of msg.files ?? []) {
+      const target = inside(dir, f.name);
+      if (!target || typeof f.text !== "string" || texts.get(f.name) === f.text) continue;
+      texts.set(f.name, f.text);
+      liveFs.writeFileSync(target, f.text);
+      send(["open", target, f.text]);
+    }
+  }
+
+  function view(msg) {
+    const target = dir && inside(dir, msg.file);
+    if (child && target && Number.isInteger(msg.line)) send(["synctex-forward", target, msg.line]);
+  }
+
+  socket._live = {
+    handle(msg) {
+      if (msg.type === "live-start") start(msg);
+      else if (msg.type === "live-update") update(msg);
+      else if (msg.type === "live-view") view(msg);
+      else if (msg.type === "live-stop") stop();
+    },
+    stop,
+  };
+  return socket._live;
+}
+
 
 // ── The bridge renews itself ─────────────────────────────────────────────
 // An agent session lives for weeks and keeps the bridge it started with,
@@ -275,7 +392,7 @@ function startHub(wss) {
         if (refusals.length >= 5) { socket.close(); return; }
         if (msg.type === "pair" && String(msg.code) === CODE) {
           role = "tab"; socket._project = msg.project ?? null; socket._session = null; tabs.add(socket);
-          socket.send(JSON.stringify({ type: "paired", asks: true, level: LEVEL })); // this bridge takes the author's requests; an earlier one drops them
+          socket.send(JSON.stringify({ type: "paired", asks: true, level: LEVEL, live: liveAvailable() })); // this bridge takes the author's requests; an earlier one drops them
           // A session that had opened this paper takes the tab back: after a
           // handover the tabs reconnect on their own and find their session.
           const owner = [...sessions].find((s) => !s.tabSock && s.info?.paper && s.info.paper === socket._project);
@@ -305,7 +422,10 @@ function startHub(wss) {
         return;
       }
       if (role === "tab") {
-        if (msg.type === "project") {
+        if (typeof msg.type === "string" && msg.type.startsWith("live-")) {
+          // Live, through TeXpresso on this computer (live.mjs).
+          liveFor(socket).handle(msg);
+        } else if (msg.type === "project") {
           socket._project = msg.project ?? null;
           if (socket._session?.info) socket._session.info.paper = socket._project;
           tellTabs();
@@ -370,7 +490,7 @@ function startHub(wss) {
       }
     });
     socket.on("close", () => {
-      if (role === "tab") { tabs.delete(socket); for (const s of sessions) if (s.tabSock === socket) s.tabSock = null; tellTabs(); }
+      if (role === "tab") { socket._live?.stop(); tabs.delete(socket); for (const s of sessions) if (s.tabSock === socket) s.tabSock = null; tellTabs(); }
       else if (session) { unbind(session); sessions.delete(session); tellTabs(); }
     });
   });
