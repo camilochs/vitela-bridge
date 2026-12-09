@@ -126,20 +126,6 @@ Channels (experimental) messages from server:vitela-bridge inject directly in th
 
 With another client, or without the flag, the request waits in Vitela's corner, and in `requests_list` while that session runs, until I tell the agent to look. I can also tell it to stay listening: it calls `requests_wait`, which returns when a request arrives. The agent has to be in that call at that moment, and some clients cut long calls. A card answers a request when the agent passes its id as `request` in `revision_propose` or `revision_propose_set`. When I accept one of its cards, or reject it without a comment, the agent is told the same way, and finds it once in `decisions_list`.
 
-## Live with TeXpresso
-
-Vitela's Live recompiles the whole paper in the tab after each pause. On my 70-page tutorial that is several seconds. With [TeXpresso](https://github.com/let-def/texpresso) beside the bridge, Live shows the page I am writing as I type: on a 55-page paper an edit on page 20 came back in 73 to 93 ms.
-
-TeXpresso needs a small change that hands the page it draws to another program ([proposed upstream](https://github.com/let-def/texpresso/pull/173)). Until it is merged, build it from my copy, on macOS or Linux:
-
-```
-brew install mupdf-tools sdl2 pkg-config      # on macOS
-git clone -b vitela-export https://github.com/camilochs/texpresso
-cd texpresso && make texpresso texpresso-xetex
-```
-
-Then start the bridge with `VITELA_TEXPRESSO=/path/to/texpresso/build/texpresso`, or put `texpresso` and `texpresso-xetex` together on your `PATH`. The bridge then tells the tab it can run Live, and Live uses it by itself. TeXpresso runs XeLaTeX: when a line of the paper is written for pdfLaTeX, Vitela proposes the change as a card.
-
 ## Tools
 
 | Tool | What it does in the tab |
@@ -171,8 +157,6 @@ Then start the bridge with `VITELA_TEXPRESSO=/path/to/texpresso/build/texpresso`
 | `VITELA_BRIDGE_CODE` | stable per machine | Fix the pairing code; otherwise it is made once and kept in `~/.config/vitela-bridge/code` |
 | `VITELA_BRIDGE_CERT`, `VITELA_BRIDGE_KEY` | unset | A certificate and key. When both are set the bridge listens as `wss://`, which a page served over HTTPS can reach |
 | `VITELA_BRIDGE_PUBLIC` | unset | The address (`host:port`) the tab should use for this bridge. `bridge_status` adds it to the pairing link as `&bridge=` |
-| `VITELA_TEXPRESSO` | `texpresso` on `PATH` | The TeXpresso that Live runs (see Live with TeXpresso) |
-| `VITELA_LIVE_SCALE` | `2` | The scale of the page images Live sends to the tab |
 
 ## From another machine
 
